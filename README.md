@@ -74,7 +74,8 @@ mounted read-only. The only thing framecurator ever writes is
 
 ```bash
 mkdir -p framecurator/data && cd framecurator
-curl -O https://raw.githubusercontent.com/paulchana/framecurator/main/docker-compose.yml
+curl -O https://raw.githubusercontent.com/paulchana/framecurator/main/docker-compose.yml.example
+# rename docker-compose.yml.example to docker-compose.yml
 # edit docker-compose.yml: point the /photos volume at your photo directory
 docker compose up -d
 ```
@@ -84,7 +85,7 @@ Then open:
 - **Curator (desktop):** `http://YOUR-SERVER:8890/`
 - **Frame (tablet):** `http://YOUR-SERVER:8891/`
 
-Example `docker-compose.yml`:
+Example `docker-compose.yml` (One in the root of the repo also [docker-compose.yml](./docker-compose.yml.example)):
 
 ```yaml
 services:

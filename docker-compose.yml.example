@@ -1,0 +1,17 @@
+services:
+  framecurator:
+    image: ghcr.io/paulchana/framecurator:latest
+    container_name: framecurator
+    restart: unless-stopped
+    volumes:
+      # READ-ONLY originals — point this at your photo library.
+      - "/path/to/your/Photos:/photos:ro"
+      # Writable state — just the tiny selection.json lives here.
+      - ./data:/data
+    ports:
+      - "8890:8080"   # curator (desktop) — keep on your LAN; do not expose
+      - "8891:8081"   # frame (tablet)
+
+# To build from source instead of pulling the published image, replace the
+# `image:` line above with:
+#   build: .
