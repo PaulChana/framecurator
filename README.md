@@ -61,6 +61,8 @@ frame picks it up quickly
   generated on the fly, and lets you toggle each photo's "show in frame" flag.
 - The **frame** requests only the selected photos and shows them as a looping,
   crossfading slideshow. It re-polls the selection every 60 seconds.
+- The **order** is a shuffle bag: every photo is shown once before any repeats,
+  consecutive slides avoid the same folder, and progress survives a page reload.
 - Selection is keyed by **file path** (relative to the photo root). Simple and
   transparent; the tradeoff is noted under [Caveats](#caveats).
 

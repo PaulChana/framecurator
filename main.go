@@ -208,6 +208,7 @@ func serveImage(w http.ResponseWriter, r *http.Request, rel string, maxDim int) 
 	}
 	f, err := os.Open(abs)
 	if err != nil {
+		log.Printf("image open failed: %v", err)
 		http.Error(w, "not found", http.StatusNotFound)
 		return
 	}
@@ -225,6 +226,7 @@ func serveImage(w http.ResponseWriter, r *http.Request, rel string, maxDim int) 
 
 	img, _, err := image.Decode(f)
 	if err != nil {
+		log.Printf("image decode failed: %s: %v", rel, err)
 		http.Error(w, "decode failed", http.StatusUnsupportedMediaType)
 		return
 	}
@@ -396,11 +398,13 @@ func (c colorRGBA) RGBA() (r, g, b, a uint32) {
 
 func writeJSON(w http.ResponseWriter, v any) {
 	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Cache-Control", "no-store")
 	_ = json.NewEncoder(w).Encode(v)
 }
 
 func writeString(w http.ResponseWriter, ct, body string) {
 	w.Header().Set("Content-Type", ct)
+	w.Header().Set("Cache-Control", "no-store")
 	_, _ = io.WriteString(w, body)
 }
 
@@ -626,59 +630,143 @@ document.body.style.setProperty('--gap',GAP+'px');
 var requestAnimFrame=(window.requestAnimationFrame||window.webkitRequestAnimationFrame||
   function(cb){return setTimeout(cb,16);});
 
-function imgURL(rel){return '/img?s='+encodeURIComponent(MAXDIM)+'&rel='+encodeURIComponent(rel);}
+function imgURL(rel){return '/img?s='+encodeURIComponent(MAXDIM)+'&rel='+encodeURIComponent(rel).replace(/'/g,'%27');}
 
 /* ---- data ---- */
-var slides=[];          /* array of slide objects: {rels:[rel] or [rel,rel]} */
-var order=[];           /* shuffled slide indices */
-var pos=0;
-var pendingItems=null;  /* staged raw items[] from repoll */
+var items=[];           /* current selection: [{rel,orient,...}] */
+var LIST_TIMEOUT=30000; /* ms before a list request counts as failed */
+var IMG_TIMEOUT=60000;  /* ms before a slide's images count as failed */
+var RETRY=15000;        /* ms before retrying when nothing could be shown */
+var FAIL_COOLDOWN=600000; /* ms to leave a photo alone after it fails */
 
+/* cb(items) on success, cb(null) on ANY failure. Always called exactly once:
+   the polling loop depends on it to keep going after a network drop. */
 function fetchList(cb){
-  var x=new XMLHttpRequest();
-  x.open('GET','/api/frame-list',true);
+  var x=new XMLHttpRequest(),finished=false,guard;
+  function finish(v){
+    if(finished){return;}
+    finished=true;clearTimeout(guard);cb(v);
+  }
+  guard=setTimeout(function(){finish(null);try{x.abort();}catch(e){}},LIST_TIMEOUT);
   x.onreadystatechange=function(){
     if(x.readyState!==4){return;}
-    if(x.status!==200){msg.innerHTML='Error '+x.status;return;}
-    var d;try{d=JSON.parse(x.responseText);}catch(e){msg.innerHTML='Bad JSON';return;}
+    if(x.status!==200){finish(null);return;}
+    var d;try{d=JSON.parse(x.responseText);}catch(e){finish(null);return;}
     /* prefer items[] (has orientation); fall back to images[] as singles */
     var it=d.items;
     if(!it){
       it=[];var im=d.images||[];var k;
       for(k=0;k<im.length;k++){it.push({rel:im[k],orient:'landscape'});}
     }
-    cb(it);
+    finish(it);
   };
-  x.send();
+  try{x.open('GET','/api/frame-list',true);x.send();}catch(e){finish(null);}
 }
 
-function shuffle(n){var a=[],i,j,t;for(i=0;i<n;i++){a.push(i);}for(i=n-1;i>0;i--){j=Math.floor(Math.random()*(i+1));t=a[i];a[i]=a[j];a[j]=t;}return a;}
+/* ---- choosing photos ----
+   A "shuffle bag": every photo is shown once before any repeats. Progress is
+   kept in localStorage so a page reload carries on instead of starting again. */
+var STORE='framecurator.bag.v1';
+var seen={};            /* rel -> 1 for photos already shown this cycle */
+var recent=[];          /* last photos shown, oldest first */
+var failed={};          /* rel -> time it last failed to load */
+var RECENT_MAX=40;
 
-/* Build slides from raw items. Portraits are paired 2-up; landscapes (and any
-   leftover single portrait) are their own slide. Pairing is done AFTER a
-   shuffle of each pool so pairings vary between cycles. */
-function buildSlides(rawItems){
-  var portraits=[],landscapes=[],i;
-  for(i=0;i<rawItems.length;i++){
-    var o=rawItems[i];
-    if(PAIR && o.orient==='portrait'){portraits.push(o.rel);}
-    else{landscapes.push(o.rel);}
+function has(o,k){return Object.prototype.hasOwnProperty.call(o,k);}
+
+function loadBag(){
+  try{
+    var d=JSON.parse(localStorage.getItem(STORE)),i;
+    if(!d||!d.seen||!d.recent){return;}
+    for(i=0;i<d.seen.length;i++){seen[d.seen[i]]=1;}
+    recent=d.recent.slice(-RECENT_MAX);
+  }catch(e){}
+}
+function saveBag(){
+  try{
+    var s=[],i;
+    for(i=0;i<items.length;i++){if(has(seen,items[i].rel)){s.push(items[i].rel);}}
+    localStorage.setItem(STORE,JSON.stringify({seen:s,recent:recent}));
+  }catch(e){}
+}
+
+function folderOf(rel){var i=rel.lastIndexOf('/');return i<0?'':rel.substring(0,i);}
+function isPortrait(it){return PAIR&&it.orient==='portrait';}
+
+/* random pick; portraits count half because each slide uses two of them,
+   which keeps the portrait/landscape mix even through the whole cycle */
+function pickWeighted(list){
+  var total=0,i,r;
+  for(i=0;i<list.length;i++){total+=isPortrait(list[i])?0.5:1;}
+  r=Math.random()*total;
+  for(i=0;i<list.length;i++){
+    r-=isPortrait(list[i])?0.5:1;
+    if(r<0){return list[i];}
   }
-  /* shuffle each pool independently */
-  var ps=shuffle(portraits.length), ls=shuffle(landscapes.length);
-  var s=[];
-  /* pair portraits two at a time */
-  for(i=0;i+1<ps.length;i+=2){s.push({rels:[portraits[ps[i]],portraits[ps[i+1]]]});}
-  if(ps.length%2===1){s.push({rels:[portraits[ps[ps.length-1]]]});} /* lone portrait */
-  /* landscapes as singles */
-  for(i=0;i<ls.length;i++){s.push({rels:[landscapes[ls[i]]]});}
-  return s;
+  return list[list.length-1];
 }
 
-function rebuild(rawItems){
-  slides=buildSlides(rawItems);
-  order=shuffle(slides.length);
-  pos=0;
+/* prefer photos from a different folder than the last slide */
+function avoidLastFolder(list){
+  if(recent.length===0){return list;}
+  var last=folderOf(recent[recent.length-1]),out=[],i;
+  for(i=0;i<list.length;i++){if(folderOf(list[i].rel)!==last){out.push(list[i]);}}
+  return out.length?out:list;
+}
+
+function unseen(list){
+  var out=[],i;
+  for(i=0;i<list.length;i++){if(!has(seen,list[i].rel)){out.push(list[i]);}}
+  return out;
+}
+
+/* choose the next slide: {rels:[rel]} or {rels:[rel,rel]}; null if none */
+function nextSlide(){
+  var now=new Date().getTime(),ok=[],i,rel;
+  for(i=0;i<items.length;i++){
+    rel=items[i].rel;
+    if(!has(failed,rel)||now-failed[rel]>FAIL_COOLDOWN){ok.push(items[i]);}
+  }
+  if(ok.length===0){failed={};return null;}
+
+  var pool=unseen(ok);
+  if(pool.length===0){seen={};pool=ok;}   /* everything shown: new cycle */
+
+  /* hold back the most recent photos, so the end of one cycle doesn't
+     repeat at the start of the next */
+  var hold={},n=Math.min(RECENT_MAX,Math.floor(ok.length/2)),fresh=[];
+  for(i=Math.max(0,recent.length-n);i<recent.length;i++){hold[recent[i]]=1;}
+  for(i=0;i<pool.length;i++){if(!has(hold,pool[i].rel)){fresh.push(pool[i]);}}
+  if(fresh.length){pool=fresh;}
+
+  var first=pickWeighted(avoidLastFolder(pool));
+  if(!isPortrait(first)){return {rels:[first.rel]};}
+  var mates=[];
+  for(i=0;i<pool.length;i++){
+    if(pool[i].rel!==first.rel&&isPortrait(pool[i])){mates.push(pool[i]);}
+  }
+  if(mates.length===0){return {rels:[first.rel]};}
+  return {rels:[first.rel,mates[Math.floor(Math.random()*mates.length)].rel]};
+}
+
+/* a random photo that has already loaded since the page opened, not the one
+   on screen now. Keeps the frame moving when many photos are failing. */
+var loaded={};
+function knownGoodSlide(){
+  var last=recent.length?recent[recent.length-1]:'',c=[],i,rel;
+  for(i=0;i<items.length;i++){
+    rel=items[i].rel;
+    if(has(loaded,rel)&&rel!==last){c.push(rel);}
+  }
+  return c.length?{rels:[c[Math.floor(Math.random()*c.length)]]}:null;
+}
+
+function markShown(slide){
+  var i;
+  for(i=0;i<slide.rels.length;i++){loaded[slide.rels[i]]=1;}
+  for(i=0;i<slide.rels.length;i++){seen[slide.rels[i]]=1;recent.push(slide.rels[i]);}
+  recent=recent.slice(-RECENT_MAX);
+  saveBag();
 }
 
 /* ---- rendering ---- */
@@ -695,17 +783,29 @@ function renderSlide(layer,slide){
   layer.innerHTML=html;
 }
 
-/* preload ALL images in a slide; cb(true) only if every one loads */
+/* preload ALL images in a slide. cb(true) only if every one loads; cb(false)
+   on an error or timeout. Always called exactly once. */
 function preloadSlide(slide,cb){
-  var need=slide.rels.length,done=0,failed=false;
-  var i;
-  for(i=0;i<slide.rels.length;i++){
-    var im=new Image();
-    im.onload=function(){if(failed){return;}done++;if(done===need){cb(true);}};
-    im.onerror=function(){if(failed){return;}failed=true;cb(false);};
-    im.src=imgURL(slide.rels[i]);
+  var need=slide.rels.length,done=0,finished=false,i,guard;
+  function finish(ok){
+    if(finished){return;}
+    finished=true;clearTimeout(guard);cb(ok);
   }
-  if(need===0){cb(false);}
+  function load(rel){
+    var im=new Image();
+    im.onload=function(){done++;if(done===need){finish(true);}};
+    im.onerror=function(){
+      if(!finished){failed[rel]=new Date().getTime();}
+      finish(false);
+    };
+    im.src=imgURL(rel);
+  }
+  guard=setTimeout(function(){
+    var k,t=new Date().getTime();
+    for(k=0;k<need;k++){failed[slide.rels[k]]=t;}
+    finish(false);
+  },IMG_TIMEOUT);
+  for(i=0;i<need;i++){load(slide.rels[i]);}
 }
 
 function show(slide){
@@ -733,71 +833,48 @@ function show(slide){
 }
 
 /* ---- sequencing ---- */
-
-function adoptPendingIfAny(){
-  if(pendingItems!==null){
-    var raw=pendingItems;pendingItems=null;
-    rebuild(raw);
-    return true;
-  }
-  return false;
-}
-
-function nextSlide(){
-  if(order.length===0){return null;}
-  if(pos>=order.length){
-    if(!adoptPendingIfAny()){order=shuffle(slides.length);pos=0;}
-    if(order.length===0){return null;}
-  }
-  var sl=slides[order[pos]];
-  pos++;
-  return sl;
-}
-
 var slideTimer=null;   /* single outstanding timer */
-var ticking=false;     /* re-entry guard (cached synchronous onload) */
+var ticking=false;     /* re-entry guard */
 
-function scheduleNext(){
+function scheduleNext(ms){
   if(slideTimer!==null){clearTimeout(slideTimer);}
-  slideTimer=setTimeout(runTick,INTERVAL*1000);
+  slideTimer=setTimeout(runTick,ms);
 }
 
 function runTick(){
   if(ticking){return;}
   ticking=true;
-  var sl=nextSlide();
-  if(sl===null){ticking=false;scheduleNext();return;}
-  attempt(sl,slides.length+2);
+  attempt(5);
 }
 
-function attempt(slide,triesLeft){
-  preloadSlide(slide,function(okAll){
-    if(okAll){
-      show(slide);
-      ticking=false;
-      scheduleNext();
-    }else if(triesLeft>0){
-      var ns=nextSlide();
-      if(ns===null){ticking=false;scheduleNext();}
-      else{attempt(ns,triesLeft-1);}
-    }else{
-      ticking=false;
-      scheduleNext();
-    }
+/* Try a few photos, the last of them one known to load. If none load, wait a
+   little rather than hammering the server. */
+function attempt(triesLeft){
+  var slide=null;
+  if(triesLeft===1){slide=knownGoodSlide();}
+  if(slide===null&&triesLeft>0){slide=nextSlide();}
+  if(slide===null){ticking=false;scheduleNext(RETRY);return;}
+  preloadSlide(slide,function(ok){
+    if(!ok){attempt(triesLeft-1);return;}
+    msg.style.display='none';
+    show(slide);
+    markShown(slide);
+    ticking=false;
+    scheduleNext(INTERVAL*1000);
   });
 }
 
-/* re-poll selection every 60s; stage only, adopt at cycle boundary */
-function itemsKey(raw){
-  var k=[],i;for(i=0;i<raw.length;i++){k.push(raw[i].rel);}return k.join('|');
-}
-var curKey='';
-function repoll(){
+/* Re-read the selection every 60s, forever. Changes apply from the next
+   slide; a failed poll keeps the current list and simply tries again. */
+var started=false;
+function poll(){
   fetchList(function(raw){
-    var k=itemsKey(raw);
-    var cmp=(pendingItems!==null)?itemsKey(pendingItems):curKey;
-    if(k!==cmp){pendingItems=raw;}
-    setTimeout(repoll,60000);
+    if(raw!==null){items=raw;}
+    if(!started){
+      if(items.length>0){started=true;runTick();}
+      else{msg.innerHTML=(raw===null)?'Waiting for server&hellip;':'No photos selected for the frame yet.';}
+    }
+    setTimeout(poll,started?60000:RETRY);
   });
 }
 
@@ -811,13 +888,7 @@ function keepAwake(){try{
 }catch(e){}}
 
 keepAwake();
-fetchList(function(raw){
-  if(raw.length===0){msg.innerHTML='No photos selected for the frame yet.';return;}
-  msg.style.display='none';
-  curKey=itemsKey(raw);
-  rebuild(raw);
-  runTick();
-  setTimeout(repoll,60000);
-});
+loadBag();
+poll();
 </script>
 </body></html>`
